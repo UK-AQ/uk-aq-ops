@@ -27,6 +27,7 @@ const DEFAULT_INGESTDB_RETENTION_DAYS = 5;
 const MIN_INGESTDB_RETENTION_DAYS = 2;
 const DEFAULT_PHASE_A_ENABLED = true;
 const DEFAULT_PHASE_A_RECENT_DAYS = 3;
+const PHASE_A_GRACE_HOURS = 12;
 const DEFAULT_DELETE_BATCH_SIZE = 50_000;
 const DEFAULT_MAX_DELETE_BATCHES_PER_HOUR = 10;
 const DEFAULT_REPAIR_ONE_MISMATCH_BUCKET = true;
@@ -245,6 +246,11 @@ function compactPruneHealthSummary(summary = {}) {
         ok: summary.phase_b_history.ok,
         run_id: summary.phase_b_history.run_id,
         status: summary.phase_b_history.status,
+        outcome: summary.phase_b_history.outcome,
+        deletion_disposition: summary.phase_b_history.deletion_disposition,
+        publication_started: summary.phase_b_history.publication_started,
+        v3_finalization_batches: summary.phase_b_history.v3_finalization_batches,
+        aggregate_day_failures: summary.phase_b_history.aggregate_day_failures,
         timing: summary.phase_b_history.timing,
         run_manifest: summary.phase_b_history.run_manifest,
         stopped_for_budget: summary.phase_b_history.stopped_for_budget,
@@ -569,9 +575,15 @@ function buildRecentUtcDayWindow(recentDays) {
     0,
   );
   const windowStartMs = utcTomorrowMidnightMs - (recentDays * DAY_MS);
+  const graceCutoffMs = Math.floor((now.getTime() - PHASE_A_GRACE_HOURS * HOUR_MS) / HOUR_MS) * HOUR_MS;
+  const windowEndMs = Math.min(utcTomorrowMidnightMs, graceCutoffMs);
   return {
     window_start: new Date(windowStartMs).toISOString(),
-    window_end: new Date(utcTomorrowMidnightMs).toISOString(),
+    window_end: new Date(windowEndMs).toISOString(),
+    reference_utc: now.toISOString(),
+    grace_hours: PHASE_A_GRACE_HOURS,
+    grace_cutoff_utc: new Date(graceCutoffMs).toISOString(),
+    grace_deferred: windowEndMs < utcTomorrowMidnightMs,
   };
 }
 
@@ -891,8 +903,7 @@ function aggregatePhaseARecentSummary(overallWindow, batches, batchSummaries, pa
     phase: "phase_a_recent",
     enabled: true,
     recent_window_days: recentDays,
-    window_start: overallWindow.window_start,
-    window_end: overallWindow.window_end,
+    ...overallWindow,
     batch_count: batches.length,
     batch_window_hours: DEFAULT_MAX_HOURS_PER_BATCH,
     ingest_bucket_count: sumIntField(batchSummaries, "ingest_bucket_count"),
@@ -2688,19 +2699,16 @@ async function runPhaseARecent(config) {
   }
 
   const overallWindow = buildRecentUtcDayWindow(config.phaseARecentDays);
-  const batches = splitWindowIntoBatches(
-    overallWindow.window_start,
-    overallWindow.window_end,
-    DEFAULT_MAX_HOURS_PER_BATCH,
-  );
+  const batches = overallWindow.window_end > overallWindow.window_start
+    ? splitWindowIntoBatches(overallWindow.window_start, overallWindow.window_end, DEFAULT_MAX_HOURS_PER_BATCH)
+    : [];
   const parentRunId = randomUUID();
   logStructured("INFO", "ingestdb_phase_a_recent_check_plan", {
     run_id: parentRunId,
     mode: "phase-a-repair-only",
     phase: "phase_a_recent",
     recent_window_days: config.phaseARecentDays,
-    window_start: overallWindow.window_start,
-    window_end: overallWindow.window_end,
+    ...overallWindow,
     batch_window_hours: DEFAULT_MAX_HOURS_PER_BATCH,
     batch_count: batches.length,
     batches_preview: sampleRows(batches),
@@ -2729,7 +2737,10 @@ async function runPhaseARecent(config) {
     parentRunId,
     config.phaseARecentDays,
   );
-  if (config.workerBudget?.report().deferred) {
+  if (batches.length === 0) {
+    aggregateSummary.skipped = true;
+    aggregateSummary.reason = "no_eligible_hours_after_grace";
+  } else if (config.workerBudget?.report().deferred) {
     aggregateSummary.status = "deferred_budget";
     aggregateSummary.budget_deferred = config.workerBudget.report().deferred;
   }
@@ -3027,7 +3038,7 @@ async function runPrune(config, adapters = {}) {
 
   const phaseBRunId = resolvePrunePhaseBRunId();
   const phaseBHistorySummary = phaseARecentSummary.status === "deferred_budget"
-    ? { enabled: Boolean(config.phaseB?.enabled), status: "stopped_budget", stopped_for_budget: true,
+    ? { enabled: Boolean(config.phaseB?.enabled), status: "stopped_budget", outcome: "stopped_budget", stopped_for_budget: true,
       budget_stop: { operation: "before_phase_b", worker_stage: workerBudget.report().deferred.stage } }
     : await runPhaseBBackupAdapter({
     dryRun: config.dryRun,
@@ -3049,6 +3060,7 @@ async function runPrune(config, adapters = {}) {
     || (phaseBHistorySummary?.aggregate_day_failures?.length || 0) > 0
     || Number(phaseBHistorySummary?.error_count || 0) > 0
     || phaseBHistorySummary?.ok === false
+    || phaseBHistorySummary?.outcome === "failed"
     || phaseBHistorySummary?.status === "failed";
   if (phaseBFailed) {
     const error = new Error(

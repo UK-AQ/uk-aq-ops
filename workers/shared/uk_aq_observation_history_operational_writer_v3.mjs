@@ -1,3 +1,6 @@
+import {
+  createV3PublicationState, publicationObjectIdentity, publicationTrackingEnabled, v3PublicationAuthorityRead,
+} from "./uk_aq_observation_history_publication_state_v3.mjs";
 import { getObservationHistoryGeneration, resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "./uk_aq_observation_history_generation.mjs";
 // @ts-nocheck -- disconnected post-cutover-only orchestration for Node writers.
 import { Buffer } from "node:buffer";
@@ -45,7 +48,9 @@ import {
   validateCanonicalHistoryV2Manifest,
 } from "./uk_aq_r2_history_canonical.mjs";
 import {
+  isTerminalPruneR2Error,
   r2GetObject,
+  r2DeleteObjects,
   r2HeadObject,
   r2PutObject,
   sha256Hex,
@@ -412,7 +417,8 @@ async function verifyRebuiltExactV3PublicationObjects({
     const budgetFailure = failures.find(({ error }) =>
       isPhaseBHistoryBudgetError(error)
     );
-    throw (budgetFailure || failures[0]).error;
+    const pruneFailure = failures.find(({ error }) => isTerminalPruneR2Error(error));
+    throw (pruneFailure || budgetFailure || failures[0]).error;
   }
   if (
     evidenceByPosition.filter((entry) => entry?.verified === true).length !==
@@ -1287,6 +1293,7 @@ export function createObservationHistoryV3CanonicalAggregatePublisher({
   getObject,
   putObject,
   listAllCommonPrefixes,
+  deleteObjects,
   recordDurableEvidence,
   observationsPrefix = DEFAULT_OBSERVATION_HISTORY_V3_STEADY_STATE_PREFIX,
   hierarchyFinalizer = finalizeR2HistoryV2ObservationsManifestHierarchy,
@@ -1303,6 +1310,7 @@ export function createObservationHistoryV3CanonicalAggregatePublisher({
         getObject,
         putObject,
         listAllCommonPrefixes,
+        deleteObjects,
       },
     });
     if (result?.ok !== true) {
@@ -1381,6 +1389,7 @@ function v3OnlyOptions({
       getObject,
       putObject: options.putObject,
       listAllCommonPrefixes: options.listAllCommonPrefixes,
+      deleteObjects: options.deleteObjects,
       recordDurableEvidence,
       observationsPrefix: options.observationsPrefix,
     });
@@ -1447,20 +1456,57 @@ export function createOperationalPruneDailyExactOnlyWriterV3(options) {
   });
 }
 
+async function runTrackedSteadyStateWriter(writer, options) {
+  if (!publicationTrackingEnabled(options.env)) return await writer(v3OnlyOptions(options));
+  if (!options.publicationOperation) throw new Error("Managed v3 writer needs a publication operation");
+  const { r2, publicationOperation } = options;
+  const state = createV3PublicationState({ r2, assertOwned: publicationOperation.assertOwned,
+    log: publicationOperation.log, assertMutationOwnership: true });
+  const scopes = [...(options.partitions ?? []).map(item => item.scope), ...(options.removedScopes ?? [])];
+  await state.begin(publicationOperation.identity, { kind: "scopes", scopes });
+  const generation = getObservationHistoryGeneration("v3");
+  const getObject = options.getObject ?? (request => r2GetObject({ r2, ...request }));
+  const read = request => getObject(v3PublicationAuthorityRead(request));
+  const put = options.putObject ?? r2PutObject;
+  const remove = options.deleteObjects ?? r2DeleteObjects;
+  const putIfChanged = options.putIfChanged ?? (request => r2PutObjectIfChanged({ r2, ...request }));
+  const result = await writer(v3OnlyOptions({
+    ...options,
+    getObject: async request => state.observe(await read(request)),
+    putObject: request => state.mutate([request.key], () => put(request), { body: request.body }),
+    deleteObjects: request => state.mutate(request.keys, () => remove(request), { body: null }),
+    putIfChanged: request => request.key === generation.observations_timeseries_latest_key
+      ? (request.sha256 === state.predecessor.latest_global.sha256
+        ? { ok: true, status: "skipped_unchanged" } : state.publishLatest(request))
+      : state.mutate([request.key], () => putIfChanged(request), { body: request.body }),
+    beforeLatestPublication: async (latest, { allowedChanges, planSha }) => {
+      const root = await read({ key: generation.observations_root_key });
+      state.observe(root);
+      state.assertPredecessorObject(await read({ key: generation.observations_timeseries_latest_key }));
+      await state.prepare({
+        canonical_root: publicationObjectIdentity(root, root.key),
+        latest_global: latest, plan_sha256: planSha, authorizedChanges: allowedChanges,
+      });
+      await options.beforeLatestPublication?.(latest, { allowedChanges, planSha });
+    },
+  }));
+  if (result.ok !== true) throw new Error("Tracked v3 writer did not finalise observation history");
+  await state.finish();
+  return result;
+}
+
 export function runDisconnectedIntegrityObservationHistoryV3Writer(options) {
-  return runIntegrityObservationHistoryV3Writer(v3OnlyOptions(options));
+  return runTrackedSteadyStateWriter(runIntegrityObservationHistoryV3Writer, options);
 }
 
 export function runDisconnectedSosHistoricalReplacementObservationHistoryV3Writer(options) {
-  return runSosHistoricalReplacementObservationHistoryV3Writer(v3OnlyOptions(options));
+  return runTrackedSteadyStateWriter(runSosHistoricalReplacementObservationHistoryV3Writer, options);
 }
 
 export function runDisconnectedSupportedBackfillObservationHistoryV3Writer(options) {
-  return runSupportedBackfillObservationHistoryV3Writer(v3OnlyOptions(options));
+  return runTrackedSteadyStateWriter(runSupportedBackfillObservationHistoryV3Writer, options);
 }
 
 export function runDisconnectedSelectedScopeReconciliationObservationHistoryV3Writer(options) {
-  return runSelectedScopeReconciliationObservationHistoryV3Writer(
-    v3OnlyOptions(options),
-  );
+  return runTrackedSteadyStateWriter(runSelectedScopeReconciliationObservationHistoryV3Writer, options);
 }

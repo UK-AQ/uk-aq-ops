@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+import { publicationTrackingEnabled, v3PublicationOperation } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { requireObservationsGlobalOperationLockContext } from "../../workers/shared/uk_aq_r2_history_writer.mjs";
+import { createPruneOriginalOperation } from "../operations/lib/uk_aq_prune_original_operation.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -924,6 +927,7 @@ export async function runProtectedBlackCarbonReconciliation({
 } = {}) {
   const args = parseLockedArgs(argv);
   const { plan, planSha256 } = await loadProtectedPlan(args);
+  let lastPublicationState;
   try {
     const verifiedSources = await verifyPinnedSourceEvidence(plan);
     const configuredEnvironment = String(env.UK_AQ_ENV_NAME || "")
@@ -975,6 +979,10 @@ export async function runProtectedBlackCarbonReconciliation({
       throw new Error("R2 endpoint, account, bucket or credential configuration contradicts target environment");
     }
     const generation = getObservationHistoryGeneration("v3");
+    const publicationLock = publicationTrackingEnabled(env) ? requireObservationsGlobalOperationLockContext({
+      env, expectedOwner: LOCK_OWNER, expectedRunId: plan.run_id,
+    }) : null;
+    const original = publicationLock ? createPruneOriginalOperation({ runId: publicationLock.run_id, nonce: publicationLock.nonce }) : null;
     const diagnostics = [];
     const result = await withHistoryWriterClient(lockDatabaseUrl, async (client) => {
       const filtered = await filterChangedWriterInputs({
@@ -995,6 +1003,16 @@ export async function runProtectedBlackCarbonReconciliation({
             indexRoot: generation.observations_timeseries_index_prefix,
             latestKey: generation.observations_timeseries_latest_key,
             r2: config.r2,
+            ...(original ? { publicationOperation: {
+              assertOwned: () => original.assertHeld("publication"),
+              identity: v3PublicationOperation({ owner: publicationLock.owner, runId: publicationLock.run_id,
+                nonce: publicationLock.nonce, writerGitSha: plan.target_writer_git_sha }),
+              log: fields => {
+                const { state, epoch_id, revision } = fields;
+                lastPublicationState = { state, epoch_id, revision };
+                console.log(JSON.stringify({ event: "v3_publication_state", ...fields }));
+              },
+            } } : {}),
             diagnosticEnvironment: plan.environment,
             diagnostics,
             expectedObservationsGlobalOperationLockOwner: LOCK_OWNER,
@@ -1008,12 +1026,13 @@ export async function runProtectedBlackCarbonReconciliation({
       statementTimeoutMs: 30_000,
       queryTimeoutMs: 30_000,
       connectionTimeoutMs: 15_000,
-    });
+    }).finally(() => original?.close());
     const writer = summarizeWriterResult(result.writerResults, result.filtered);
     await updateReport(plan, {
       protected_plan_sha256: planSha256,
       pinned_source_files_reverified: verifiedSources.length,
       writer,
+      last_publication_state: lastPublicationState,
       non_empty_replacement_scope_count:
         writer.submitted_replacement_scope_count,
       explicit_removal_scope_count: writer.submitted_removal_scope_count,
@@ -1033,6 +1052,7 @@ export async function runProtectedBlackCarbonReconciliation({
     await updateReport(plan, {
       ok: false,
       final_status: "failed_protected_r2_phase",
+      last_publication_state: lastPublicationState,
       completed_at_utc: new Date().toISOString(),
       failures: [
         ...(Array.isArray(plan.failures) ? plan.failures : []),
