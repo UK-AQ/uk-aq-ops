@@ -4,9 +4,9 @@ import {
   fetchWithTimeout,
   hasRequiredR2Config,
   normalizePrefix,
-  r2GetObject,
-  r2HeadObject,
-  r2PutObject,
+  r2GetObject as getR2Object,
+  r2HeadObject as headR2Object,
+  r2PutObject as putR2Object,
   sha256Hex,
 } from "../shared/r2_sigv4.mjs";
 import {
@@ -20,6 +20,35 @@ import {
   serializeLatestState,
 } from "./latest_state_core.mjs";
 import { createLatestSnapshotLocalR2Cache } from "./local_r2_cache.ts";
+
+// Count builder calls and successful object bodies. Transport retries and headers
+// are owned by the shared helper and are outside these counters.
+const R2_TRANSFER = {
+  head_calls: 0,
+  get_calls: 0,
+  put_calls: 0,
+  successful_get_body_bytes: 0,
+  successful_put_body_bytes: 0,
+};
+
+function r2HeadObject(options: { r2: typeof R2_CONFIG; key: string; accept_encoding_identity?: boolean }) {
+  R2_TRANSFER.head_calls += 1;
+  return headR2Object(options);
+}
+
+async function r2GetObject(options: { r2: typeof R2_CONFIG; key: string; accept_encoding_identity?: boolean }) {
+  R2_TRANSFER.get_calls += 1;
+  const object = await getR2Object(options);
+  R2_TRANSFER.successful_get_body_bytes += object.body.byteLength;
+  return object;
+}
+
+async function r2PutObject(options: { r2: typeof R2_CONFIG; key: string; body: Uint8Array; content_type?: string }) {
+  R2_TRANSFER.put_calls += 1;
+  const result = await putR2Object(options);
+  R2_TRANSFER.successful_put_body_bytes += result.bytes;
+  return result;
+}
 
 type LatestSnapshotContractVersion = "v2";
 
@@ -417,10 +446,25 @@ const R2_CONFIG = {
   secret_access_key: optionalEnvAny(["CFLARE_R2_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY"]) || "",
 };
 
+const INVOCATION_ID = (Deno.env.get("UK_AQ_LATEST_SNAPSHOT_INVOCATION_ID") || "").trim() ||
+  crypto.randomUUID();
 const LOCAL_R2_CACHE = createLatestSnapshotLocalR2Cache({
   enabled: UK_AQ_LATEST_SNAPSHOT_LOCAL_CACHE_ENABLED,
   directory: UK_AQ_LATEST_SNAPSHOT_LOCAL_CACHE_DIR,
+  invocation_id: INVOCATION_ID,
 });
+
+// Per-child diagnostics only; counts do not affect cache acceptance or requests.
+const LOCAL_CACHE_R2_IO = {
+  read_count: 0,
+  warm_hits: 0,
+  head_requests: 0,
+  head_duration_ms: 0,
+  fallback_get_requests: 0,
+  fallback_get_duration_ms: 0,
+  fallback_get_bytes: 0,
+};
+let localCacheReadSequence = 0;
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -434,39 +478,98 @@ function optionalEnvAny(names: string[]): string | null {
   return null;
 }
 
-async function loadDurableR2Object(key: string) {
-  const local = await LOCAL_R2_CACHE.readValidated(key, async () => {
-    const head = await r2HeadObject({ r2: R2_CONFIG, key });
-    return {
-      exists: Boolean(head.exists),
-      etag: "etag" in head && typeof head.etag === "string" ? head.etag : null,
-    };
-  }, (body) => {
-    try {
-      JSON.parse(new TextDecoder().decode(body));
-      return true;
-    } catch {
-      return false;
+async function loadDurableR2Object(
+  key: string,
+): Promise<{ parsed: unknown; bytes: number; sha256: string } | { body: Uint8Array }> {
+  const readSequence = ++localCacheReadSequence;
+  LOCAL_CACHE_R2_IO.read_count += 1;
+  const startedMs = performance.now();
+  let headRequests = 0;
+  let headDurationMs = 0;
+  let getRequests = 0;
+  let getDurationMs = 0;
+  let getBytes = 0;
+  let result = "error";
+  const before = LOCAL_R2_CACHE.summary();
+  try {
+    const local = await LOCAL_R2_CACHE.readValidated(key, async () => {
+      const headStarted = performance.now();
+      headRequests += 1;
+      LOCAL_CACHE_R2_IO.head_requests += 1;
+      try {
+        const head = await r2HeadObject({
+          r2: R2_CONFIG,
+          key,
+          accept_encoding_identity: true,
+        });
+        return {
+          exists: Boolean(head.exists),
+          etag: "etag" in head && typeof head.etag === "string" ? head.etag : null,
+          sha256: "sha256" in head && typeof head.sha256 === "string" ? head.sha256 : null,
+          bytes: "bytes" in head && typeof head.bytes === "number" ? head.bytes : null,
+          last_modified: "last_modified" in head && typeof head.last_modified === "string"
+            ? head.last_modified : null,
+        };
+      } finally {
+        const duration = performance.now() - headStarted;
+        headDurationMs += duration;
+        LOCAL_CACHE_R2_IO.head_duration_ms += duration;
+      }
+    });
+    if (local) {
+      result = "warm_hit";
+      LOCAL_CACHE_R2_IO.warm_hits += 1;
+      return local;
     }
-  });
-  if (local) {
-    return {
-      key,
-      body: local.body,
-      bytes: local.body.byteLength,
-      etag: local.etag,
-    };
-  }
 
-  const object = await r2GetObject({ r2: R2_CONFIG, key });
-  const stored = await LOCAL_R2_CACHE.store(key, object.body, object.etag);
-  if (!stored) {
-    console.warn(JSON.stringify({
-      event: "latest_snapshot_local_cache_write_warning",
+    getRequests += 1;
+    LOCAL_CACHE_R2_IO.fallback_get_requests += 1;
+    const getStarted = performance.now();
+    let object: Awaited<ReturnType<typeof r2GetObject>>;
+    try {
+      object = await r2GetObject({
+        r2: R2_CONFIG,
+        key,
+        accept_encoding_identity: true,
+      });
+    } finally {
+      const duration = performance.now() - getStarted;
+      getDurationMs += duration;
+      LOCAL_CACHE_R2_IO.fallback_get_duration_ms += duration;
+    }
+    getBytes += object.body.byteLength;
+    LOCAL_CACHE_R2_IO.fallback_get_bytes += object.body.byteLength;
+    const stored = await LOCAL_R2_CACHE.store(key, object.body, object.etag);
+    if (!stored) {
+      console.warn(JSON.stringify({
+        event: "latest_snapshot_local_cache_write_warning",
+        invocation_id: INVOCATION_ID,
+        key,
+      }));
+    }
+    result = "fallback_get";
+    return object;
+  } finally {
+    const after = LOCAL_R2_CACHE.summary();
+    console.log(JSON.stringify({
+      event: "latest_snapshot_local_cache_r2_read",
+      invocation_id: INVOCATION_ID,
+      child_pid: Deno.pid,
+      read_sequence: readSequence,
       key,
+      result,
+      cache_mismatch_delta: after.fingerprint_mismatch - before.fingerprint_mismatch,
+      cache_cold_miss_delta: after.cold_miss - before.cold_miss,
+      cache_corrupt_delta: after.corrupt - before.corrupt,
+      cache_validation_error_delta: after.validation_error - before.validation_error,
+      head_requests: headRequests,
+      head_duration_ms: Math.round(headDurationMs),
+      fallback_get_requests: getRequests,
+      fallback_get_duration_ms: Math.round(getDurationMs),
+      fallback_get_bytes: getBytes,
+      duration_ms: Math.round(performance.now() - startedMs),
     }));
   }
-  return object;
 }
 
 async function updateLocalR2CacheAfterPut(
@@ -787,7 +890,14 @@ function subscriptionPath(): string {
   return `projects/${PUBSUB_PROJECT_ID}/subscriptions/${PUBSUB_SUBSCRIPTION}`;
 }
 
+let googleAccessToken: { token: string; reuseUntilMs: number } | null = null;
+
 async function fetchGoogleAccessToken(): Promise<string> {
+  const requestedAtMs = performance.now();
+  if (googleAccessToken && requestedAtMs < googleAccessToken.reuseUntilMs) {
+    return googleAccessToken.token;
+  }
+  googleAccessToken = null;
   const response = await fetchWithTimeout(
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
     { headers: { "Metadata-Flavor": "Google" } },
@@ -799,6 +909,13 @@ async function fetchGoogleAccessToken(): Promise<string> {
   const payload = await response.json().catch(() => null);
   const token = typeof payload?.access_token === "string" ? payload.access_token.trim() : "";
   if (!token) throw new Error("Metadata token response missing access_token");
+
+  const expiresIn = payload?.expires_in;
+  if (typeof expiresIn === "number" && Number.isSafeInteger(expiresIn) && expiresIn > 30) {
+    // Count request latency against the lifetime and refresh before expiry.
+    const reuseUntilMs = requestedAtMs + (expiresIn - 30) * 1000;
+    if (performance.now() < reuseUntilMs) googleAccessToken = { token, reuseUntilMs };
+  }
   return token;
 }
 
@@ -824,6 +941,7 @@ async function pubsubPost(path: string, body: Record<string, unknown>): Promise<
       const payload = await response.json().catch(() => ({}));
       if (response.ok) return asRecord(payload) || {};
 
+      googleAccessToken = null;
       const message = asRecord(payload)?.error
         ? JSON.stringify(asRecord(payload)?.error)
         : `HTTP ${response.status}`;
@@ -834,6 +952,7 @@ async function pubsubPost(path: string, body: Record<string, unknown>): Promise<
       }
       throw new Error(message);
     } catch (error) {
+      googleAccessToken = null;
       lastError = error instanceof Error ? error.message : String(error);
       if (attempt < PUBSUB_PULL_RETRIES) {
         await sleep(Math.min(5000, attempt * 1000));
@@ -931,11 +1050,11 @@ function decodeMessageRow(message: PubsubPullMessage): DecodedMessage {
 async function loadState(strict = false): Promise<LoadedState> {
   try {
     const existing = await loadDurableR2Object(UK_AQ_LATEST_SNAPSHOT_STATE_KEY);
-    const text = new TextDecoder().decode(existing.body);
-    const bytes = existing.body.byteLength;
     let parsed: unknown = null;
     try {
-      parsed = JSON.parse(text);
+      parsed = "body" in existing
+        ? JSON.parse(new TextDecoder().decode(existing.body))
+        : existing.parsed;
     } catch {
       if (strict) throw new Error("Durable latest-state object is not valid JSON.");
       parsed = null;
@@ -1000,8 +1119,8 @@ async function loadState(strict = false): Promise<LoadedState> {
     }
     return {
       stateMap,
-      existingHash: sha256Hex(existing.body),
-      existingBytes: bytes,
+      existingHash: "body" in existing ? sha256Hex(existing.body) : existing.sha256,
+      existingBytes: "body" in existing ? existing.body.byteLength : existing.bytes,
       validForReuse,
     };
   } catch (error) {
@@ -1371,9 +1490,12 @@ async function loadMetadataIndex(): Promise<{
   try {
     const cacheObject = await loadDurableR2Object(UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_CACHE_KEY);
     objectsRead += 1;
-    bytesRead += cacheObject.body.byteLength;
-    const text = new TextDecoder().decode(cacheObject.body);
-    const parsed = normalizeCoreMetadataCacheFile(JSON.parse(text));
+    bytesRead += "body" in cacheObject ? cacheObject.body.byteLength : cacheObject.bytes;
+    const parsed = normalizeCoreMetadataCacheFile(
+      "body" in cacheObject
+        ? JSON.parse(new TextDecoder().decode(cacheObject.body))
+        : cacheObject.parsed,
+    );
     if (
       parsed &&
       isMetadataCacheFresh(parsed) &&
@@ -1381,7 +1503,7 @@ async function loadMetadataIndex(): Promise<{
     ) {
       return {
         metadata: buildMetadataIndex(parsed),
-        durableHash: sha256Hex(cacheObject.body),
+        durableHash: "body" in cacheObject ? sha256Hex(cacheObject.body) : cacheObject.sha256,
         stats: {
           refreshed: false,
           source_day_utc: parsed.source_day_utc || null,
@@ -1811,8 +1933,9 @@ async function flushPubsubRows(): Promise<{ rows: ObservationMessageRow[]; valid
 async function loadExistingManifest(): Promise<SnapshotManifest | null> {
   try {
     const existing = await loadDurableR2Object(UK_AQ_LATEST_SNAPSHOT_MANIFEST_KEY);
-    const text = new TextDecoder().decode(existing.body);
-    const parsed = JSON.parse(text);
+    const parsed: unknown = "body" in existing
+      ? JSON.parse(new TextDecoder().decode(existing.body))
+      : existing.parsed;
     if (!parsed || typeof parsed !== "object") return null;
     return parsed as SnapshotManifest;
   } catch {
@@ -1938,6 +2061,9 @@ function reusablePhysicalEntries(
 }
 
 async function main(): Promise<void> {
+  if (Deno.env.get("UK_AQ_LATEST_SNAPSHOT_OWNER") !== "cloud-run") {
+    throw new Error("Latest Snapshot Cloud Run owner is fenced");
+  }
   const reconciliationRequest = await loadIntegrityReconciliationRequest();
   const isReconciliation = reconciliationRequest !== null;
   if (!hasRequiredR2Config(R2_CONFIG)) {
@@ -2055,6 +2181,8 @@ async function main(): Promise<void> {
 
   console.log(JSON.stringify({
     event: "latest_snapshot_state_apply",
+    invocation_id: INVOCATION_ID,
+    child_pid: Deno.pid,
     timestamp: utcNowIso(),
     pull: pulled.summary,
     state_apply: stateApply,
@@ -2340,11 +2468,20 @@ async function main(): Promise<void> {
   };
   console.log(JSON.stringify({
     event: "latest_snapshot_job_summary",
+    invocation_id: INVOCATION_ID,
+    child_pid: Deno.pid,
     timestamp: new Date().toISOString(),
     ...report,
     build_path: buildPath,
     fast_path_rejection_reason: reuse.reason,
+    manifest_published: !manifestFailed,
+    r2_transfer: R2_TRANSFER,
     local_cache: LOCAL_R2_CACHE.summary(),
+    local_cache_r2_io: {
+      ...LOCAL_CACHE_R2_IO,
+      head_duration_ms: Math.round(LOCAL_CACHE_R2_IO.head_duration_ms),
+      fallback_get_duration_ms: Math.round(LOCAL_CACHE_R2_IO.fallback_get_duration_ms),
+    },
     run_reports: {
       mode: UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_POLICY.mode,
       source: UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_POLICY.source,
