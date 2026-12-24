@@ -21,8 +21,8 @@ export function pruneR2AllowanceMs(ordinaryRequests, {
     + R2_PUBLICATION_SAFETY_MARGIN_MS;
 }
 
-const SHELL_LIFETIME_MS = 18_000_000;
-const WORK_LIFETIME_MS = 17_880_000;
+const SHELL_LIFETIME_MS = 10_800_000;
+const WORK_LIFETIME_MS = 10_680_000;
 const LAUNCH_FLAG = "--actions-worker-origin";
 const CHILD_FLAG = "--actions-worker-child";
 const CLOCK = "linux_proc_uptime";
@@ -57,7 +57,7 @@ function assertLauncher(pid, jobPath, launchArgs) {
   const [executable, ...args] = procArgs(pid);
   if (args[3]) args[3] = resolve(args[3]);
   if (basename(executable) !== "timeout"
-    || !sameArgs(args, ["--kill-after=30s", "300m", "node", jobPath, ...launchArgs])) {
+    || !sameArgs(args, ["--kill-after=30s", "180m", "node", jobPath, ...launchArgs])) {
     throw new Error("wrong launcher");
   }
 }
