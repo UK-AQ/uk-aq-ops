@@ -19,7 +19,7 @@ concurrency:
 jobs:
   prune-daily:
     runs-on: ubuntu-latest
-    timeout-minutes: 190
+    timeout-minutes: 310
     env:
       # Optional JSONgen handover only; canonical Prune behaviour is unchanged.
       UK_AQ_ENV_NAME: ${{ vars.UK_AQ_ENV_NAME }}
@@ -59,7 +59,7 @@ jobs:
       UK_AQ_R2_HISTORY_CURSOR_FETCH_ROWS: ${{ vars.UK_AQ_R2_HISTORY_CURSOR_FETCH_ROWS || '20000' }}
       UK_AQ_R2_HISTORY_ROW_GROUP_SIZE: ${{ vars.UK_AQ_R2_HISTORY_ROW_GROUP_SIZE || '100000' }}
       UK_AQ_R2_HISTORY_MAX_CANDIDATES_PER_RUN: ${{ vars.UK_AQ_R2_HISTORY_MAX_CANDIDATES_PER_RUN || '500' }}
-      UK_AQ_PRUNE_DAILY_PHASE_B_MAX_SECONDS_PER_RUN: ${{ vars.UK_AQ_PRUNE_DAILY_PHASE_B_MAX_SECONDS_PER_RUN || '10740' }}
+      UK_AQ_PRUNE_DAILY_PHASE_B_MAX_SECONDS_PER_RUN: ${{ vars.UK_AQ_PRUNE_DAILY_PHASE_B_MAX_SECONDS_PER_RUN || '17940' }}
       UK_AQ_PRUNE_DAILY_PHASE_B_STOP_BEFORE_TIMEOUT_SECONDS: ${{ vars.UK_AQ_PRUNE_DAILY_PHASE_B_STOP_BEFORE_TIMEOUT_SECONDS || '60' }}
       UK_AQ_R2_HISTORY_VERSION: ${{ vars.UK_AQ_R2_HISTORY_VERSION || '' }}
       UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED: ${{ vars.UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED || 'false' }}
@@ -135,9 +135,9 @@ jobs:
           if [ "${missing}" -ne 0 ]; then
             exit 1
           fi
-          if [ "${UK_AQ_PRUNE_DAILY_PHASE_B_MAX_SECONDS_PER_RUN}" != "10740" ] ||
+          if [ "${UK_AQ_PRUNE_DAILY_PHASE_B_MAX_SECONDS_PER_RUN}" != "17940" ] ||
              [ "${UK_AQ_PRUNE_DAILY_PHASE_B_STOP_BEFORE_TIMEOUT_SECONDS}" != "60" ]; then
-            echo "Set the Prune Daily Phase B repository variables to 10740 and 60, or unset them to use the approved defaults."
+            echo "Set the Prune Daily Phase B repository variables to 17940 and 60, or unset them to use the approved defaults."
             exit 1
           fi
           node --input-type=module -e '
