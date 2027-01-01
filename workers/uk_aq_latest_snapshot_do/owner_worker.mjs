@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { PilotError } from "./config.mjs";
+import { SnapshotError } from "./config.mjs";
 import { readOwnerConfig } from "./owner_config.mjs";
 import { r2Access, sameObject } from "./io.mjs";
 import { pubsubClient, readServiceAccount } from "./pubsub.mjs";
@@ -22,17 +22,7 @@ export class LatestSnapshotOwner extends DurableObject {
   #instanceId = crypto.randomUUID();
   #hasHandledEvent = false;
   #latestScheduledTime = -Infinity;
-  #retention = new RetentionLease({
-    UK_AQ_LATEST_SNAPSHOT_PILOT_KEEPALIVE_MODE:
-      this.env.UK_AQ_LATEST_SNAPSHOT_OWNER === "do" ? "alarm" : "off",
-  }, this.ctx.storage, (retention) => {
-    console.log(JSON.stringify({
-      event: "latest_snapshot_retention_summary",
-      trigger_mode: "timer_expiry",
-      instance_id: this.#instanceId,
-      retention,
-    }));
-  });
+  #retention = new RetentionLease(this.env.UK_AQ_LATEST_SNAPSHOT_OWNER === "do", this.ctx.storage);
 
   #instanceStart() {
     const instanceStart = this.#hasHandledEvent ? "warm" : "cold";
@@ -54,8 +44,8 @@ export class LatestSnapshotOwner extends DurableObject {
   }
 
   async run(scheduledTime, triggerMode = "scheduler") {
-    if (this.env.UK_AQ_LATEST_SNAPSHOT_OWNER !== "do") throw new PilotError("owner_not_active");
-    if (triggerMode !== "scheduler" && triggerMode !== "manual") throw new PilotError("invalid_trigger_mode");
+    if (this.env.UK_AQ_LATEST_SNAPSHOT_OWNER !== "do") throw new SnapshotError("owner_not_active");
+    if (triggerMode !== "scheduler" && triggerMode !== "manual") throw new SnapshotError("invalid_trigger_mode");
     const startedAt = new Date();
     const context = {
       event: "latest_snapshot_job_summary",
@@ -136,7 +126,7 @@ export class LatestSnapshotOwner extends DurableObject {
     };
     let phase = "configuration";
     const checkBudget = () => {
-      if (Date.now() >= deadline) throw new PilotError("invocation_time_budget");
+      if (Date.now() >= deadline) throw new SnapshotError("invocation_time_budget");
     };
     async function timed(name, action) {
       phase = name;
@@ -163,7 +153,7 @@ export class LatestSnapshotOwner extends DurableObject {
       if (pulled.ackIds.size) {
         await timed("acknowledgement", async () => {
           if (!sameObject(saved.object, await r2.outputHead(config.stateKey))) {
-            throw new PilotError("durable_state_changed_before_ack");
+            throw new SnapshotError("durable_state_changed_before_ack");
           }
           await gcp.acknowledge(pulled.ackIds);
         });
@@ -171,12 +161,12 @@ export class LatestSnapshotOwner extends DurableObject {
       await timed("publication", () => publish(r2, config, saved, metadata, summary, startedAt, checkBudget, triggerMode));
       if (summary.pubsub.pull_error || summary.pubsub.unacknowledgeable_ids) {
         phase = "pubsub";
-        throw new PilotError(summary.pubsub.pull_error ?? "unacknowledgeable_ids");
+        throw new SnapshotError(summary.pubsub.pull_error ?? "unacknowledgeable_ids");
       }
       summary.outcome = "completed";
     } catch (error) {
       summary.failure_phase = phase;
-      summary.failure_reason = error instanceof PilotError ? error.message : "operation_failed";
+      summary.failure_reason = error instanceof SnapshotError ? error.message : "operation_failed";
       this.#cache.clear();
       // Only controlled error codes go to provider invocation logs.
       throw new Error("latest_snapshot_owner:" + summary.failure_phase + ":" + summary.failure_reason);

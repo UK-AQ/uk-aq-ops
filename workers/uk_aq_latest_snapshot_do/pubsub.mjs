@@ -1,4 +1,4 @@
-import { PilotError } from "./config.mjs";
+import { SnapshotError } from "./config.mjs";
 import { decoder, MiB, readBytes } from "./io.mjs";
 import { asRecord, normalizeTimestamp } from "./model.ts";
 
@@ -21,14 +21,14 @@ export function readServiceAccount(secret) {
   try {
     value = JSON.parse(secret);
   } catch {
-    throw new PilotError("invalid_google_service_account_secret");
+    throw new SnapshotError("invalid_google_service_account_secret");
   }
   if (value?.type !== "service_account" ||
     !/^[a-z0-9][a-z0-9-]*@[a-z0-9][a-z0-9-]*\.iam\.gserviceaccount\.com$/.test(value.client_email ?? "") ||
     !/^[a-f0-9]{40}$/.test(value.private_key_id ?? "") ||
     typeof value.private_key !== "string" || value.private_key.length > 16_384 ||
     !/^-----BEGIN PRIVATE KEY-----\s+[\sA-Za-z0-9+/=]+-----END PRIVATE KEY-----\s*$/.test(value.private_key)) {
-    throw new PilotError("invalid_google_service_account_secret");
+    throw new SnapshotError("invalid_google_service_account_secret");
   }
   return value;
 }
@@ -95,9 +95,9 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
 
   async function post(kind, endpoint, body, contentType, maxBytes, token) {
     const remaining = remainingMs(kind);
-    if (remaining < 250) throw new PilotError("invocation_time_budget");
+    if (remaining < 250) throw new SnapshotError("invocation_time_budget");
     if (stats.pull_requests + stats.ack_requests + stats.token_requests >= MAX_GOOGLE_REQUESTS) {
-      throw new PilotError("google_request_budget");
+      throw new SnapshotError("google_request_budget");
     }
     stats[kind + "_requests"]++;
     const responseStats = stats[kind + "_body_bytes"];
@@ -126,16 +126,16 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
       }
       bytes = await readBytes(response.body, maxBytes, (size) => { responseStats.received += size; });
     } catch (error) {
-      if (error instanceof PilotError) throw error;
-      throw new PilotError(kind + "_transport");
+      if (error instanceof SnapshotError) throw error;
+      throw new SnapshotError(kind + "_transport");
     }
     let payload;
     try {
       payload = bytes.byteLength ? asRecord(JSON.parse(decoder.decode(bytes))) : {};
     } catch {
-      throw new PilotError(kind + "_invalid_json");
+      throw new SnapshotError(kind + "_invalid_json");
     }
-    if (!payload) throw new PilotError(kind + "_invalid_response");
+    if (!payload) throw new SnapshotError(kind + "_invalid_response");
     return { status: response.status, payload };
   }
 
@@ -150,7 +150,7 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
     try {
       assertion = await createAssertion(identity);
     } catch {
-      throw new PilotError("google_assertion_failed");
+      throw new SnapshotError("google_assertion_failed");
     }
     const request = new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
@@ -159,11 +159,11 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
     const { payload, status } = await post(
       "token", TOKEN_URL, request.toString(), "application/x-www-form-urlencoded", 64 * 1024,
     );
-    if (!payload) throw new PilotError("google_token_http_" + status);
+    if (!payload) throw new SnapshotError("google_token_http_" + status);
     if (typeof payload.access_token !== "string" || !/^[A-Za-z0-9._~+\/=-]+$/.test(payload.access_token) ||
       !Number.isSafeInteger(payload.expires_in) || payload.expires_in < 60 ||
       typeof payload.token_type !== "string" || payload.token_type.toLowerCase() !== "bearer") {
-      throw new PilotError("invalid_google_token_response");
+      throw new SnapshotError("invalid_google_token_response");
     }
     session.token = payload.access_token;
     session.reuseUntil = now + (Math.min(3600, payload.expires_in) - 30) * 1000;
@@ -179,10 +179,10 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
         const result = await post(kind, url + ":" + method, body, "application/json", maxBytes, token);
         if (result.payload) return result.payload;
         if (result.status === 401) session.token = null;
-        failure = new PilotError(kind + "_http_" + result.status);
+        failure = new SnapshotError(kind + "_http_" + result.status);
         if (result.status !== 401 && !RETRYABLE_STATUS.has(result.status)) throw failure;
       } catch (error) {
-        if (!(error instanceof PilotError) || error.message !== kind + "_transport") throw error;
+        if (!(error instanceof SnapshotError) || error.message !== kind + "_transport") throw error;
         failure = error;
       }
       if (attempt !== 0 || remainingMs(kind) < 1500) throw failure;
@@ -210,7 +210,7 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
         try {
           payload = await request("pull", JSON.stringify({ maxMessages, returnImmediately: true }), MAX_PULL_RESPONSE);
         } catch (error) {
-          if (!(error instanceof PilotError)) throw error;
+          if (!(error instanceof SnapshotError)) throw error;
           stats.pull_stop = error.message;
           if (error.message === "body_limit") {
             stats.oversize_pull_responses++;
@@ -225,7 +225,7 @@ export function pubsubClient(config, identity, session, summary, remainingMs) {
         }
         const messages = payload.receivedMessages ?? [];
         if (!Array.isArray(messages) || messages.length > maxMessages) {
-          throw new PilotError("invalid_pull_envelope");
+          throw new SnapshotError("invalid_pull_envelope");
         }
         if (!messages.length) {
           stats.pull_stop = "empty";

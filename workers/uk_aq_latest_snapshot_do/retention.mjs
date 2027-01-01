@@ -1,5 +1,3 @@
-import { readKeepaliveMode } from "./config.mjs";
-
 const LEASE_MS = 75_000;
 const ALARM_INTERVAL_MS = 5_000;
 
@@ -16,27 +14,20 @@ function counters() {
 }
 
 export class RetentionLease {
-  #env;
+  #enabled;
   #storage;
-  #reportExpiry;
   #queue = Promise.resolve();
   #mode;
   #expiresAt = null;
-  #timer = null;
   #counts = counters();
 
-  constructor(env, storage, reportExpiry) {
-    this.#env = env;
+  constructor(enabled, storage) {
+    this.#enabled = enabled;
     this.#storage = storage;
-    this.#reportExpiry = reportExpiry;
   }
 
   configuredMode() {
-    try {
-      return readKeepaliveMode(this.#env);
-    } catch {
-      return "invalid";
-    }
+    return this.#enabled ? "alarm" : "off";
   }
 
   afterRun(completedAt) {
@@ -74,10 +65,6 @@ export class RetentionLease {
 
   #clearLease() {
     this.#expiresAt = null;
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
-    }
   }
 
   #expireLease() {
@@ -100,7 +87,6 @@ export class RetentionLease {
     let operation = "cancel_alarm";
     try {
       if (this.#expiresAt !== null && Date.now() >= this.#expiresAt) this.#expireLease();
-      if (mode === "invalid") this.#recordFailure("invalid_keepalive_mode");
       if (mode !== this.#mode) {
         this.#clearLease();
         this.#mode = mode;
@@ -108,36 +94,16 @@ export class RetentionLease {
         // prior version. An already-delivered alarm can just finish.
         if (mode !== "alarm" && await this.#storage.getAlarm() !== null) await this.#deleteAlarm();
       }
-      if (mode === "off" || mode === "invalid" || (completedAt === null && !mayRearm)) return;
+      if (mode === "off" || (completedAt === null && !mayRearm)) return;
 
       const expiresAt = completedAt === null ? this.#expiresAt : completedAt + LEASE_MS;
       const now = Date.now();
       if (expiresAt === null || expiresAt <= now) return;
-      if (mode === "timer") {
-        if (completedAt === null) return;
-        operation = "schedule_timer";
-        this.#clearLease();
-        const timer = setTimeout(() => {
-          if (this.#timer !== timer) return;
-          this.#timer = null;
-          this.#expireLease();
-          this.#reportExpiry(this.#takeSummary());
-        }, expiresAt - now);
-        this.#timer = timer;
-        this.#expiresAt = expiresAt;
-        this.#counts.lease_renewals++;
-        return;
-      }
-
       operation = "read_alarm";
       const pending = await this.#storage.getAlarm();
       // Time can advance while storage is awaited. Preserve an eligible
       // pending alarm, including one installed while a duplicate was queued.
       const afterRead = Date.now();
-      if (this.configuredMode() !== "alarm") {
-        this.#clearLease();
-        return;
-      }
       if (afterRead >= expiresAt) {
         if (this.#expiresAt !== null) this.#expireLease();
         return;

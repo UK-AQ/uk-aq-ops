@@ -9,6 +9,7 @@ if [[ "$direction" != to-do && "$direction" != to-cloud-run && "$direction" != p
 fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/owner-target.sh"
+source "$here/owner-settings.sh"
 verify_owner_target
 # Resolve the same environment-local settings and defaults as the Cloud Run workflow.
 # A failed repository lookup is not evidence that an override is absent.
@@ -31,19 +32,9 @@ repo_setting() {
 }
 service="$(repo_setting GCP_LATEST_SNAPSHOT_SERVICE_NAME uk-aq-latest-snapshot-builder)"
 scheduler="$(repo_setting GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME uk-aq-latest-snapshot-every-minute)"
-subscription="$(repo_setting UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION uk-aq-latest-snapshot-sub)"
-if [[ "$subscription" != projects/* ]]; then
-  subscription="projects/$GCP_PROJECT_ID/subscriptions/$subscription"
-fi
+configured_subscription="$(repo_setting UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION uk-aq-latest-snapshot-sub)"
 generation="$(repo_setting UK_AQ_R2_HISTORY_VERSION '')"
-if ! core_prefix="$(UK_AQ_R2_HISTORY_VERSION="$generation" node --input-type=module -e '
-  import { pathToFileURL } from "node:url";
-  const { resolveObservationHistoryGeneration } = await import(pathToFileURL(process.argv[1]).href);
-  process.stdout.write(resolveObservationHistoryGeneration(process.env).core_prefix);
-' "$here/../shared/uk_aq_observation_history_generation.mjs" 2>/dev/null)"; then
-  echo 'Missing or invalid repository observation history generation; no handover started.' >&2
-  exit 2
-fi
+resolve_owner_settings "$configured_subscription" "$generation"
 # Do not silently replace a local target that disagrees with the deployment configuration.
 for pair in GCP_LATEST_SNAPSHOT_SERVICE_NAME:service \
   GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME:scheduler \
@@ -57,18 +48,8 @@ for pair in GCP_LATEST_SNAPSHOT_SERVICE_NAME:service \
   fi
   export "$name=${!resolved}"
 done
-if [[ "$UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION" != "projects/$GCP_PROJECT_ID/subscriptions/"* ]]; then
-  echo 'Active subscription must be a full path in the selected GCP project.' >&2
-  exit 2
-fi
-pilot_subscription="${UK_AQ_LATEST_SNAPSHOT_PILOT_PUBSUB_SUBSCRIPTION:-}"
-if [[ -n "$pilot_subscription${UK_AQ_LATEST_SNAPSHOT_PILOT_R2_BUCKET:-}${UK_AQ_LATEST_SNAPSHOT_PILOT_R2_PREFIX:-}" &&
-      ( "$pilot_subscription" != "projects/$GCP_PROJECT_ID/subscriptions/"* ||
-        "$pilot_subscription" == "$UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION" ) ]]; then
-  echo 'Pilot configuration must identify a distinct subscription in the selected GCP project.' >&2
-  exit 2
-fi
-for name in UK_AQ_ENV_NAME GCP_PROJECT_ID UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID CFLARE_R2_BUCKET; do
+for name in UK_AQ_ENV_NAME GCP_PROJECT_ID UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID CFLARE_R2_BUCKET \
+  UK_AQ_LATEST_SNAPSHOT_DO_WORKER_NAME; do
   if ! configured="$(gh variable get "$name" --repo "$owner_repo" --json value --jq .value 2>/dev/null)" ||
      [[ "$configured" != "${!name}" ]]; then
     echo "Repository variable $name does not match the selected environment." >&2
@@ -79,40 +60,52 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 node "$here/render-owner-config.mjs" > "$scratch/owner-paused.toml"
 node "$here/render-owner-config.mjs" --enable-cron > "$scratch/owner-active.toml"
-if [[ -n "$pilot_subscription" && "$direction" != to-cloud-run ]]; then
-  node "$here/render-config.mjs" > "$scratch/pilot-paused.toml"
-fi
-
 gcloud pubsub subscriptions describe "$UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION" \
   --project "$GCP_PROJECT_ID" --format='value(name)' > /dev/null 2>&1 || {
     echo 'Active subscription preflight failed.' >&2; exit 1;
   }
-gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
-  --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
-  --format='value(metadata.name)' > /dev/null 2>&1 || {
-    echo 'Cloud Run service preflight failed.' >&2; exit 1;
-  }
-guard_label="$(gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
-  --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
-  --format='value(metadata.labels.owner_guard)' 2>/dev/null)"
-if [[ "$guard_label" != v1 ]]; then
-  echo 'The deployed Cloud Run service lacks the owner guard; deploy the guarded revision first.' >&2
+if ! service_names="$(gcloud run services list --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
+  --format='value(metadata.name)' 2>/dev/null)"; then
+  echo 'Cloud Run service inventory failed; no handover started.' >&2
   exit 1
 fi
-gcloud scheduler jobs describe "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
-  --project "$GCP_PROJECT_ID" --location "$GCP_REGION" \
-  --format='value(name)' > /dev/null 2>&1 || {
-    echo 'Cloud Scheduler job preflight failed.' >&2; exit 1;
-  }
-cloud_revision="$(gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
-  --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
-  --format='value(status.latestReadyRevisionName)' 2>/dev/null)"
-scheduler_state="$(gcloud scheduler jobs describe "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
-  --project "$GCP_PROJECT_ID" --location "$GCP_REGION" \
-  --format='value(state)' 2>/dev/null)"
-workflow_owner="$(gh variable get UK_AQ_LATEST_SNAPSHOT_OWNER --repo "$owner_repo" --json value --jq .value 2>/dev/null)"
-if [[ -z "$cloud_revision" || -z "$scheduler_state" || ! "$workflow_owner" =~ ^(off|cloud-run|cloudflare)$ ]]; then
-  echo 'Current owner, Cloud Run revision or scheduler state is unknown; no handover started.' >&2
+if ! job_names="$(gcloud scheduler jobs list --project "$GCP_PROJECT_ID" --location "$GCP_REGION" \
+  --format='value(name)' 2>/dev/null)"; then
+  echo 'Cloud Scheduler job inventory failed; no handover started.' >&2
+  exit 1
+fi
+cloud_service_present=false
+cloud_revision=absent
+if grep -Fxq "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" <<< "$service_names"; then
+  cloud_service_present=true
+  if ! guard_label="$(gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
+    --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
+    --format='value(metadata.labels.owner_guard)' 2>/dev/null)" || [[ "$guard_label" != v1 ]]; then
+    echo 'Cannot verify the deployed Cloud Run owner guard; no handover started.' >&2
+    exit 1
+  fi
+  if ! cloud_revision="$(gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
+    --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
+    --format='value(status.latestReadyRevisionName)' 2>/dev/null)" || [[ -z "$cloud_revision" ]]; then
+    echo 'Cloud Run revision preflight failed; no handover started.' >&2
+    exit 1
+  fi
+fi
+scheduler_present=false
+scheduler_state=absent
+if grep -Fxq -e "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
+    -e "projects/$GCP_PROJECT_ID/locations/$GCP_REGION/jobs/$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" <<< "$job_names"; then
+  scheduler_present=true
+  if ! scheduler_state="$(gcloud scheduler jobs describe "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
+    --project "$GCP_PROJECT_ID" --location "$GCP_REGION" \
+    --format='value(state)' 2>/dev/null)" || [[ -z "$scheduler_state" ]]; then
+    echo 'Cloud Scheduler state preflight failed; no handover started.' >&2
+    exit 1
+  fi
+fi
+if ! workflow_owner="$(gh variable get UK_AQ_LATEST_SNAPSHOT_OWNER --repo "$owner_repo" \
+    --json value --jq .value 2>/dev/null)" || [[ ! "$workflow_owner" =~ ^(off|cloud-run|cloudflare)$ ]]; then
+  echo 'Current repository owner is unknown; no handover started.' >&2
   exit 1
 fi
 if [[ "$direction" == to-cloud-run && "$workflow_owner" != off && "$workflow_owner" != cloudflare ]]; then
@@ -125,6 +118,7 @@ if [[ "$direction" == to-do && "$workflow_owner" == cloudflare ]]; then
 fi
 echo "Preflight: Cloud Run revision=$cloud_revision, scheduler=$scheduler_state, workflow owner=$workflow_owner."
 echo 'Verify the recorded R2 baseline, DO deployment revision, subscription and Integrity hold before proceeding.'
+echo 'Finish or cancel queued and running Latest Snapshot deployments, and hold new deployments during handover.'
 
 cloud_run_traffic() {
   gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
@@ -169,12 +163,19 @@ verify_cloud_run_fence() {
   fi
 }
 
+pause_scheduler() {
+  if [[ "$scheduler_present" == true ]]; then
+    gcloud scheduler jobs pause "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
+      --project "$GCP_PROJECT_ID" --location "$GCP_REGION" > /dev/null 2>&1 || {
+        echo 'Scheduler pause failed; do not enable an incoming writer.' >&2; exit 1;
+      }
+  fi
+}
+
 pause_cloud_run() {
   local outgoing_revisions revision timeout_seconds max_timeout=0 drain_seconds
-  gcloud scheduler jobs pause "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
-    --project "$GCP_PROJECT_ID" --location "$GCP_REGION" > /dev/null 2>&1 || {
-      echo 'Scheduler pause failed; both owners must remain off.' >&2; exit 1;
-    }
+  pause_scheduler
+  if [[ "$cloud_service_present" == false ]]; then return; fi
   if ! outgoing_revisions="$(cloud_run_traffic)" || [[ -z "$outgoing_revisions" ]]; then
     echo 'Cannot determine outgoing Cloud Run traffic targets. Do not start the DO.' >&2; exit 1
   fi
@@ -204,7 +205,7 @@ pause_cloud_run() {
 
 confirm_drain() {
   local reply=''
-  if ! read -r -p 'Confirm outgoing writer drained, authoritative R2 identities recorded, and no other writer active. Type DRAINED: ' reply < /dev/tty; then
+  if ! read -r -p 'Confirm outgoing writer drained, authoritative R2 identities recorded, and no other writer or deployment active. Type DRAINED: ' reply < /dev/tty; then
     echo 'Drain confirmation unavailable; both owners remain fenced.' >&2
     exit 1
   fi
@@ -214,31 +215,24 @@ confirm_drain() {
   fi
 }
 
-pause_pilot() {
-  if [[ -f "$scratch/pilot-paused.toml" ]]; then
-    wrangler deploy --config "$scratch/pilot-paused.toml" > /dev/null 2>&1 || {
-      echo 'Pilot pause deployment failed; do not start the DO owner.' >&2; exit 1;
-    }
-    sleep 90
-  fi
-}
-
 if [[ "$direction" == pause ]]; then
   gh variable set UK_AQ_LATEST_SNAPSHOT_OWNER --body off --repo "$owner_repo" > /dev/null 2>&1
   gh variable set GCP_LATEST_SNAPSHOT_SCHEDULER_ENABLED --body false --repo "$owner_repo" > /dev/null 2>&1
-  pause_pilot
   wrangler deploy --config "$scratch/owner-paused.toml" > /dev/null 2>&1
   pause_cloud_run
+  if [[ "$cloud_service_present" == false ]]; then
+    # There was no Cloud Run drain wait after deploying the paused DO.
+    sleep 180
+  fi
   confirm_drain
-  verify_cloud_run_fence "$fenced_revision"
+  if [[ "$cloud_service_present" == true ]]; then verify_cloud_run_fence "$fenced_revision"; fi
   echo 'Both owners are fenced. Reviewed maintenance recovery may now proceed.'
 elif [[ "$direction" == to-do ]]; then
   gh variable set UK_AQ_LATEST_SNAPSHOT_OWNER --body off --repo "$owner_repo" > /dev/null 2>&1
   gh variable set GCP_LATEST_SNAPSHOT_SCHEDULER_ENABLED --body false --repo "$owner_repo" > /dev/null 2>&1
-  pause_pilot
   pause_cloud_run
   confirm_drain
-  verify_cloud_run_fence "$fenced_revision"
+  if [[ "$cloud_service_present" == true ]]; then verify_cloud_run_fence "$fenced_revision"; fi
   wrangler deploy --config "$scratch/owner-active.toml" > /dev/null 2>&1 || {
     echo 'DO owner deployment failed; Cloud Run remains fenced and paused.' >&2; exit 1;
   }
@@ -255,11 +249,19 @@ else
   wrangler deploy --config "$scratch/owner-paused.toml" > /dev/null 2>&1 || {
     echo 'DO pause failed; do not enable Cloud Run.' >&2; exit 1;
   }
+  if [[ "$cloud_service_present" == false || "$scheduler_present" == false ]]; then
+    pause_scheduler
+  fi
   # Allow the old invocation and 75-second alarm lease to expire.
   sleep 180
   confirm_drain
   gh variable set UK_AQ_LATEST_SNAPSHOT_OWNER --body cloud-run --repo "$owner_repo" > /dev/null 2>&1
   gh variable set GCP_LATEST_SNAPSHOT_SCHEDULER_ENABLED --body true --repo "$owner_repo" > /dev/null 2>&1
+  if [[ "$cloud_service_present" == false || "$scheduler_present" == false ]]; then
+    echo 'DO fenced and drained. Dispatch the Cloud Run deployment workflow to restore the service and scheduler:'
+    printf 'gh workflow run uk_aq_latest_snapshot_cloud_run_deploy.yml --repo %s --ref main\n' "$owner_repo"
+    exit 0
+  fi
   gcloud run services update "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
     --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
     --update-env-vars=UK_AQ_LATEST_SNAPSHOT_OWNER=cloud-run > /dev/null 2>&1 || {

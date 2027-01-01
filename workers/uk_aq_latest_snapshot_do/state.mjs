@@ -3,7 +3,7 @@ import {
   latestStateKey,
   serializeLatestState,
 } from "../uk_aq_latest_snapshot_cloud_run/latest_state_core.mjs";
-import { PilotError } from "./config.mjs";
+import { SnapshotError } from "./config.mjs";
 import { decoder, isSha256, jsonBytes, MiB, readBytes, sameObject, sha256 } from "./io.mjs";
 import {
   buildMetadataIndex,
@@ -38,31 +38,9 @@ const TABLE_MAPPERS = {
 };
 
 export async function loadCheckpoint(r2, config) {
-  if (!config.seedKey) {
-    const state = await r2.load(config.stateKey, MAX_STATE_BYTES, parseState);
-    if (!state?.value) throw new PilotError("missing_or_invalid_durable_state");
-    return { state, seedHash: null };
-  }
-  const seed = await r2.load(config.seedKey, 16 * 1024, (value) => {
-    const created = normalizeTimestamp(value?.subscription_created_at);
-    const captured = normalizeTimestamp(value?.captured_at);
-    if (value?.schema_version !== 1 || value.subscription !== config.subscription ||
-      value.core_metadata_prefix !== config.core || !isSha256(value.state_sha256) ||
-      !isSha256(value.source_manifest_sha256) || !isSha256(value.source_metadata_cache_sha256) ||
-      !created || !captured || created > captured || Date.parse(captured) > Date.now()) return null;
-    return value;
-  });
-  if (!seed?.value) throw new PilotError("missing_or_invalid_pilot_seed");
-
   const state = await r2.load(config.stateKey, MAX_STATE_BYTES, parseState);
-  if (!state?.value) throw new PilotError("missing_or_invalid_durable_state");
-  // A baseline has the exact captured hash. Every checkpoint the pilot
-  // commits carries the hash of the immutable enrolment record.
-  const lineage = state.object.customMetadata?.pilot_seed_sha256;
-  if (lineage ? lineage !== seed.hash : state.hash !== seed.value.state_sha256) {
-    throw new PilotError("state_seed_lineage_mismatch");
-  }
-  return { state, seedHash: seed.hash };
+  if (!state?.value) throw new SnapshotError("missing_or_invalid_durable_state");
+  return state;
 }
 
 function parseState(value) {
@@ -100,9 +78,9 @@ async function newestCoreManifest(r2, prefix) {
     const key = `${prefix}/day_utc=${day}/manifest.json`;
     const object = await r2.coreHead(key);
     if (object?.version && object.etag && object.uploaded instanceof Date) return { day, key, object };
-    if (object) throw new PilotError("core_manifest_identity_missing");
+    if (object) throw new SnapshotError("core_manifest_identity_missing");
   }
-  throw new PilotError("core_manifest_missing");
+  throw new SnapshotError("core_manifest_missing");
 }
 
 export async function loadMetadata(r2, config, summary) {
@@ -126,7 +104,7 @@ export async function loadMetadata(r2, config, summary) {
   }
 
   const input = await r2.coreGet(newest.key, 512 * 1024);
-  if (!sameObject(input?.object, newest.object)) throw new PilotError("core_manifest_changed_during_read");
+  if (!sameObject(input?.object, newest.object)) throw new SnapshotError("core_manifest_changed_during_read");
   const text = decoder.decode(input.bytes);
   let manifest;
   let tables;
@@ -136,9 +114,9 @@ export async function loadMetadata(r2, config, summary) {
     tables = coreMetadataTableKeys(manifest);
     inventory = JSON.parse(text).tables;
   } catch {
-    throw new PilotError("core_manifest_invalid_or_incomplete");
+    throw new SnapshotError("core_manifest_invalid_or_incomplete");
   }
-  if (manifest.day_utc !== null && manifest.day_utc !== newest.day) throw new PilotError("core_manifest_day_mismatch");
+  if (manifest.day_utc !== null && manifest.day_utc !== newest.day) throw new SnapshotError("core_manifest_day_mismatch");
   const document = {
     source_core_prefix: config.core,
     schema_version: 3,
@@ -153,24 +131,24 @@ export async function loadMetadata(r2, config, summary) {
     const dayPath = `${config.core}/day_utc=${newest.day}/`;
     if (!key.startsWith(dayPath) || !/^[a-z0-9_./=-]+$/i.test(key) ||
       key.split("/").some((part) => !part || part === ".." || part === ".")) {
-      throw new PilotError("core_table_outside_snapshot");
+      throw new SnapshotError("core_table_outside_snapshot");
     }
     const object = await r2.coreGet(key, 8 * MiB);
-    if (!object) throw new PilotError("core_table_missing");
+    if (!object) throw new SnapshotError("core_table_missing");
     const expectedHash = inventory.find((entry) => entry?.key === key)?.sha256;
     if (expectedHash !== undefined && (!isSha256(expectedHash) || expectedHash !== await sha256(object.bytes))) {
-      throw new PilotError("core_table_checksum_mismatch");
+      throw new SnapshotError("core_table_checksum_mismatch");
     }
     const expanded = key.endsWith(".gz")
       ? await readBytes(new Blob([object.bytes]).stream().pipeThrough(new DecompressionStream("gzip")), 12 * MiB)
       : object.bytes;
     expandedBytes += expanded.byteLength;
-    if (expandedBytes > 32 * MiB) throw new PilotError("core_expanded_byte_budget");
+    if (expandedBytes > 32 * MiB) throw new SnapshotError("core_expanded_byte_budget");
     let rows;
     try {
       rows = parseNdjsonRows(decoder.decode(expanded), 50_000);
     } catch (error) {
-      if (error instanceof RangeError) throw new PilotError("core_table_row_budget");
+      if (error instanceof RangeError) throw new SnapshotError("core_table_row_budget");
       throw error;
     }
     document[table] = TABLE_MAPPERS[table](rows);
@@ -178,12 +156,12 @@ export async function loadMetadata(r2, config, summary) {
 
   const verified = await newestCoreManifest(r2, config.core);
   if (verified.key !== newest.key || !sameObject(verified.object, newest.object)) {
-    throw new PilotError("core_manifest_changed_during_refresh");
+    throw new SnapshotError("core_manifest_changed_during_refresh");
   }
   document.generated_at = new Date().toISOString();
   const index = buildMetadataIndex(document);
   const bytes = jsonBytes(document);
-  if (bytes.byteLength > MAX_METADATA_BYTES) throw new PilotError("metadata_cache_byte_budget");
+  if (bytes.byteLength > MAX_METADATA_BYTES) throw new SnapshotError("metadata_cache_byte_budget");
   const hash = await sha256(bytes);
   if (hash !== cached?.hash) {
     await r2.put(config.metadataKey, bytes, {
@@ -196,7 +174,7 @@ export async function loadMetadata(r2, config, summary) {
   return { index, hash, refreshed: true };
 }
 
-export async function applyAndPersist(r2, config, checkpoint, rows, metadata, ingestedAt, summary) {
+export async function applyAndPersist(r2, config, state, rows, metadata, ingestedAt, summary) {
   const connectorCounts = new Map();
   function connector(id) {
     const key = connectorCounts.has(id) || connectorCounts.size < 31 ? id : "other";
@@ -213,7 +191,6 @@ export async function applyAndPersist(r2, config, checkpoint, rows, metadata, in
   summary.state_policy = eligible.summary;
   const stats = summary.state;
   const changedKeys = new Set();
-  const state = checkpoint.state;
   const candidate = eligible.rows.length ? new Map(state.value) : state.value;
 
   // Keep the Cloud Run application loop's semantics. The direct comparator
@@ -252,11 +229,11 @@ export async function applyAndPersist(r2, config, checkpoint, rows, metadata, in
   stats.transitions = stats.applied_new + stats.applied_newer;
   stats.unique_changed_timeseries = changedKeys.size;
   stats.entries = candidate.size;
-  if (candidate.size > MAX_STATE_ENTRIES) throw new PilotError("state_entry_budget");
+  if (candidate.size > MAX_STATE_ENTRIES) throw new SnapshotError("state_entry_budget");
   if (!stats.transitions) return state;
 
   const bytes = new TextEncoder().encode(serializeLatestState(candidate, ingestedAt));
-  if (bytes.byteLength > MAX_STATE_BYTES) throw new PilotError("state_byte_budget");
+  if (bytes.byteLength > MAX_STATE_BYTES) throw new SnapshotError("state_byte_budget");
   const hash = await sha256(bytes);
   if (hash === state.hash) return state;
   // The current build uses Cloud Run's application order. The next run sees
@@ -269,7 +246,6 @@ export async function applyAndPersist(r2, config, checkpoint, rows, metadata, in
   const saved = await r2.put(config.stateKey, bytes, {
     previous: state.object,
     hash,
-    customMetadata: checkpoint.seedHash ? { pilot_seed_sha256: checkpoint.seedHash } : undefined,
     value: persisted,
   });
   stats.written = true;

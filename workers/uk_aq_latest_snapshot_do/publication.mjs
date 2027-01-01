@@ -1,4 +1,4 @@
-import { JSON_CONTENT_TYPE, PilotError, POLLUTANTS } from "./config.mjs";
+import { JSON_CONTENT_TYPE, SnapshotError, POLLUTANTS } from "./config.mjs";
 import { hex, isSha256, jsonBytes, MiB, sha256 } from "./io.mjs";
 import {
   asRecord,
@@ -164,7 +164,7 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
           count: rows.length,
           data: rows,
         });
-        if (body.byteLength > 12 * MiB) throw new PilotError("product_byte_budget");
+        if (body.byteLength > 12 * MiB) throw new SnapshotError("product_byte_budget");
         const hash = await sha256(body);
         const actual = products.get(pollutant);
         changed = !matchesProduct(actual, hash, body.byteLength);
@@ -185,7 +185,7 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
       if (changed) publication.changed_count++;
       else publication.skipped_unchanged_count++;
     } catch (failure) {
-      error = failure instanceof PilotError ? failure.message : "product_build_or_write_failed";
+      error = failure instanceof SnapshotError ? failure.message : "product_build_or_write_failed";
       warnings.push(entry.id + ": " + error);
       publication.failure_count++;
       changed = false;
@@ -254,8 +254,8 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
       publication.run_report_written = true;
     } catch {
       publication.run_report_failed = true;
-      throw new PilotError("run_report_write_failed");
+      throw new SnapshotError("run_report_write_failed");
     }
   }
-  if (!ok) throw new PilotError("partial_publication");
+  if (!ok) throw new SnapshotError("partial_publication");
 }

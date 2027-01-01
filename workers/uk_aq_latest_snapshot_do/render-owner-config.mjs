@@ -19,8 +19,10 @@ if (!/^[a-z][a-z0-9-]{2,62}$/.test(workerName ?? "") || workerName === "uk-aq-la
 const stub = { head() {}, get() {}, put() {} };
 const targets = readOwnerConfig({
   ...env,
+  UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE: env.UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE || undefined,
+  UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS: env.UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS || undefined,
   CORE_METADATA: stub,
-  PILOT_OUTPUT: stub,
+  SNAPSHOT_OUTPUT: stub,
   UK_AQ_LATEST_SNAPSHOT_OWNER: "do",
   UK_AQ_LATEST_SNAPSHOT_R2_PREFIX: "latest_snapshots/v2",
   UK_AQ_LATEST_SNAPSHOT_STATE_PREFIX: "latest_snapshots_state/v1",
@@ -45,7 +47,7 @@ rendered = rendered.replace('UK_AQ_LATEST_SNAPSHOT_OWNER = "off"',
   `UK_AQ_LATEST_SNAPSHOT_OWNER = ${JSON.stringify(active ? "do" : "off")}`);
 if (active) rendered = rendered.replace("crons = []", 'crons = ["* * * * *"]');
 rendered = rendered.replace('UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS = "86400"',
-  `UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS = ${JSON.stringify(env.UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS ?? "86400")}`);
+  `UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS = ${JSON.stringify(String(targets.ttlMs / 1000))}`);
 rendered = rendered.replace('UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE = "failures"',
   `UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE = ${JSON.stringify(targets.reportMode)}`);
 process.stdout.write(rendered);

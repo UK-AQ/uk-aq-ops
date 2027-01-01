@@ -1,4 +1,4 @@
-import { JSON_CONTENT_TYPE, PilotError } from "./config.mjs";
+import { JSON_CONTENT_TYPE, SnapshotError } from "./config.mjs";
 import { toStableJson } from "./model.ts";
 
 export const MiB = 1024 * 1024;
@@ -34,7 +34,7 @@ export async function readBytes(stream, limit, onBytes = () => {}) {
       onBytes(value.byteLength);
       if (length > limit) {
         await reader.cancel().catch(() => {});
-        throw new PilotError("body_limit");
+        throw new SnapshotError("body_limit");
       }
       chunks.push(value);
     }
@@ -55,8 +55,8 @@ export function sameObject(a, b) {
   return Boolean(a?.version && a.etag && a.version === b?.version && a.etag === b?.etag);
 }
 
-function cacheIdentity({ version, etag, customMetadata }) {
-  return { version, etag, customMetadata };
+function cacheIdentity({ version, etag }) {
+  return { version, etag };
 }
 
 export function r2Access(env, config, cache, summary, checkBudget) {
@@ -78,17 +78,17 @@ export function r2Access(env, config, cache, summary, checkBudget) {
     if (!object) return null;
     if (object.size > maxBytes) {
       await object.body.cancel().catch(() => {});
-      throw new PilotError("r2_object_size_limit");
+      throw new SnapshotError("r2_object_size_limit");
     }
     const bytes = await readBytes(object.body, maxBytes, (size) => { stats.get_body_bytes += size; });
-    if (object.size !== bytes.byteLength) throw new PilotError("r2_body_size_mismatch");
+    if (object.size !== bytes.byteLength) throw new SnapshotError("r2_body_size_mismatch");
     return { object, bytes };
   }
 
   async function load(key, maxBytes, parse) {
     const previous = cache.get(key);
     if (previous) {
-      const identity = await head(env.PILOT_OUTPUT, key);
+      const identity = await head(env.SNAPSHOT_OUTPUT, key);
       if (sameObject(previous.object, identity)) {
         summary.cache.hits++;
         return previous;
@@ -99,14 +99,14 @@ export function r2Access(env, config, cache, summary, checkBudget) {
     }
 
     summary.cache.misses++;
-    const found = await get(env.PILOT_OUTPUT, key, maxBytes);
+    const found = await get(env.SNAPSHOT_OUTPUT, key, maxBytes);
     if (!found) return null;
-    if (!found.object.version || !found.object.etag) throw new PilotError("r2_object_identity_missing");
+    if (!found.object.version || !found.object.etag) throw new SnapshotError("r2_object_identity_missing");
     let value;
     try {
       value = parse(JSON.parse(decoder.decode(found.bytes)), found.object);
     } catch (error) {
-      if (error instanceof PilotError) throw error;
+      if (error instanceof SnapshotError) throw error;
       value = null;
     }
     if (value === null) summary.cache.invalid_documents++;
@@ -116,25 +116,24 @@ export function r2Access(env, config, cache, summary, checkBudget) {
   }
 
   return {
-    outputHead: (key) => head(env.PILOT_OUTPUT, key),
+    outputHead: (key) => head(env.SNAPSHOT_OUTPUT, key),
     coreHead: (key) => head(env.CORE_METADATA, key),
     coreGet: (key, maxBytes) => get(env.CORE_METADATA, key, maxBytes),
     load,
-    async put(key, bytes, { previous, hash, customMetadata, value } = {}) {
-      if (!keys.has(key) && !isReportKey(key)) throw new PilotError("r2_write_outside_pilot");
+    async put(key, bytes, { previous, hash, value } = {}) {
+      if (!keys.has(key) && !isReportKey(key)) throw new SnapshotError("r2_write_outside_snapshot");
       checkBudget();
       // On any failed or ambiguous write the next invocation re-reads R2.
       cache.delete(key);
       stats.put_requests++;
       stats.put_attempt_body_bytes += bytes.byteLength;
       const onlyIf = previous ? { etagMatches: previous.etag } : { etagDoesNotMatch: "*" };
-      const object = await env.PILOT_OUTPUT.put(key, bytes, {
+      const object = await env.SNAPSHOT_OUTPUT.put(key, bytes, {
         onlyIf,
         sha256: hash,
         httpMetadata: { contentType: JSON_CONTENT_TYPE },
-        customMetadata,
       });
-      if (!object?.version || !object.etag) throw new PilotError("r2_write_conflict_or_unknown");
+      if (!object?.version || !object.etag) throw new SnapshotError("r2_write_conflict_or_unknown");
       stats.put_success_body_bytes += bytes.byteLength;
       const entry = { object: cacheIdentity(object), value, hash };
       if (value !== undefined) cache.set(key, entry);
